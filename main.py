@@ -87,31 +87,23 @@ def fmt_exact(d: Decimal, min_decimals: int = MIN_DECIMALS) -> str:
 
 
 def fmt_interval_label(sec: int) -> str:
-    """Склонение периода для подписи: 'за 1 минуту', 'за 2 минуты', 'за 3 минуты', 'за 5 минут'."""
+    """Короткая подпись периода: '1min', '2min', '3min', '5min' или '90s'."""
     if sec >= 60 and sec % 60 == 0:
-        m = sec // 60
-        m10, m100 = m % 10, m % 100
-        if m10 == 1 and m100 != 11:
-            unit = "минуту"
-        elif 2 <= m10 <= 4 and not (12 <= m100 <= 14):
-            unit = "минуты"
-        else:
-            unit = "минут"
-        return f"за {m} {unit}"
-    return f"за {sec} сек"
+        return f"{sec // 60}min"
+    return f"{sec}s"
 
 
 def fmt_pct_interval(cur: Decimal, prev: Decimal | None, interval_sec: int = INTERVAL_SEC) -> str:
     lbl = fmt_interval_label(interval_sec)
     if prev is None or prev == 0:
-        return f"(0.00% {lbl})"
+        return f"(0.00% | {lbl})"
     pct = (cur - prev) / prev * Decimal("100")
     rounded = pct.quantize(Decimal("0.01"))
     if rounded > 0:
-        return f"(+{rounded:.2f}% {lbl})"
+        return f"(+{rounded:.2f}% | {lbl})"
     if rounded < 0:
-        return f"({rounded:.2f}% {lbl})"
-    return f"(0.00% {lbl})"
+        return f"({rounded:.2f}% | {lbl})"
+    return f"(0.00% | {lbl})"
 
 
 def load_state() -> tuple[Decimal | None, float]:
@@ -339,7 +331,7 @@ async def get_gram_price(client: httpx.AsyncClient, need_open: bool = False) -> 
 def build_message(price: Decimal, prev_price: Decimal | None, interval_sec: int = INTERVAL_SEC) -> str:
     """Формат:
     $0.7378
-    (-0.13% за 2 минуты)
+    (-0.09% | 3min)
     Весь текст — синяя кликабельная ссылка на канал.
     """
     href = html.escape(LINK_URL, quote=True)
