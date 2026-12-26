@@ -38,8 +38,8 @@ def _resolve_state_file() -> str:
         return env_p
     for d in (os.getenv("DATA_DIR", "").strip(), "/app/data", "/data", "/var/data"):
         if d and os.path.isdir(d) and os.access(d, os.W_OK):
-            return os.path.join(d, "ton_state.json")
-    return ".ton_state.json"
+            return os.path.join(d, "gram_state.json")
+    return ".gram_state.json"
 
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -53,6 +53,7 @@ INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "300"))       # 300 сек = 5 ми
 ALIGN_TO_CLOCK = os.getenv("ALIGN_TO_CLOCK", "1") == "1"   # 1 = ровно в :00, :05, :10...
 MIN_DECIMALS = int(os.getenv("MIN_DECIMALS", "4"))         # минимум знаков после запятой (без округления)
 STATE_FILE = _resolve_state_file()
+HEALTH_PORT = int(os.getenv("PORT", "0") or "0")           # если хостинг даёт PORT — держим HTTP 200 OK
 
 
 @dataclass
@@ -97,82 +98,69 @@ def fmt_pct_5m(cur: Decimal, prev: Decimal | None) -> str:
     return "(0.00%)"
 
 
-def load_prev_price() -> Decimal | None:
+def load_state() -> tuple[Decimal | None, float]:
+    """Возвращает (prev_price, last_sent_ts)."""
     if not os.path.isfile(STATE_FILE):
-        return None
+        return None, 0.0
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         ts = float(data.get("ts", 0))
-        if time.time() - ts > max(INTERVAL_SEC * 2, 600):
-            return None
-        return to_dec(data.get("price"))
+        price = to_dec(data.get("price"))
+        return price, ts
     except Exception:
-        return None
+        return None, 0.0
 
 
-def save_prev_price(price: Decimal) -> None:
+def save_state(price: Decimal, ts: float | None = None) -> None:
     try:
         parent = os.path.dirname(os.path.abspath(STATE_FILE))
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"price": format(price, "f"), "ts": time.time()}, f)
+            json.dump({"price": format(price, "f"), "ts": time.time() if ts is None else ts}, f)
     except Exception:
         logging.warning("Не удалось сохранить %s", STATE_FILE)
 
 
-# --- Источники цен (цепочка с автопереключением) ---
+def _check_fresh(ts_ms_or_s: int | float | str | None, max_age_sec: int = 900) -> None:
+    """Отсекает делистнутые/замороженные тикеры, у которых данные старые."""
+    if ts_ms_or_s is None or ts_ms_or_s == "":
+        return
+    v = float(ts_ms_or_s)
+    if v > 1e12:
+        v /= 1000.0
+    if v > 0 and (time.time() - v) > max_age_sec:
+        raise ValueError(f"Устаревшие данные биржи (возраст {int(time.time() - v)}с)")
 
-async def fetch_bybit(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
-    r = await client.get(
-        "https://api.bybit.com/v5/market/tickers",
-        params={"category": "spot", "symbol": "TONUSDT"},
-    )
-    r.raise_for_status()
-    item = r.json()["result"]["list"][0]
-    price = to_dec(item.get("lastPrice"))
-    if price is None:
-        raise ValueError("Bybit: empty lastPrice")
 
-    open_5m = None
-    if need_5m_open:
-        try:
-            kr = await client.get(
-                "https://api.bybit.com/v5/market/kline",
-                params={"category": "spot", "symbol": "TONUSDT", "interval": "5", "limit": "2"},
-            )
-            kr.raise_for_status()
-            klist = kr.json()["result"]["list"]
-            if len(klist) >= 2:
-                open_5m = to_dec(klist[1][1])
-            elif klist:
-                open_5m = to_dec(klist[0][1])
-        except Exception:
-            pass
-    return PriceData(source="Bybit", price=price, open_5m=open_5m)
-
+# --- Источники цен GRAM / USDT (бывш. Toncoin) с проверкой живого рынка ---
 
 async def fetch_okx(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
     r = await client.get(
         "https://www.okx.com/api/v5/market/ticker",
-        params={"instId": "TON-USDT"},
+        params={"instId": "GRAM-USDT"},
     )
     r.raise_for_status()
-    item = r.json()["data"][0]
+    data = r.json().get("data") or []
+    if not data:
+        raise ValueError("OKX: empty data")
+    item = data[0]
     price = to_dec(item.get("last"))
-    if price is None:
-        raise ValueError("OKX: empty last")
+    vol = to_dec(item.get("vol24h")) or Decimal("0")
+    if price is None or price <= 0 or vol <= 0:
+        raise ValueError("OKX: inactive pair GRAM-USDT")
+    _check_fresh(item.get("ts"))
 
     open_5m = None
     if need_5m_open:
         try:
             kr = await client.get(
                 "https://www.okx.com/api/v5/market/candles",
-                params={"instId": "TON-USDT", "bar": "5m", "limit": "2"},
+                params={"instId": "GRAM-USDT", "bar": "5m", "limit": "2"},
             )
             kr.raise_for_status()
-            klist = kr.json()["data"]
+            klist = kr.json().get("data") or []
             if len(klist) >= 2:
                 open_5m = to_dec(klist[1][1])
             elif klist:
@@ -182,25 +170,93 @@ async def fetch_okx(client: httpx.AsyncClient, need_5m_open: bool = False) -> Pr
     return PriceData(source="OKX", price=price, open_5m=open_5m)
 
 
-async def fetch_binance(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
+async def fetch_bybit(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
     r = await client.get(
-        "https://api.binance.com/api/v3/ticker/price",
-        params={"symbol": "TONUSDT"},
+        "https://api.bybit.com/v5/market/tickers",
+        params={"category": "spot", "symbol": "GRAMUSDT"},
     )
     r.raise_for_status()
-    price = to_dec(r.json().get("price"))
-    if price is None:
-        raise ValueError("Binance: empty price")
+    lst = (r.json().get("result") or {}).get("list") or []
+    if not lst:
+        raise ValueError("Bybit: empty list")
+    item = lst[0]
+    price = to_dec(item.get("lastPrice"))
+    vol = to_dec(item.get("volume24h")) or Decimal("0")
+    if price is None or price <= 0 or vol <= 0:
+        raise ValueError("Bybit: inactive pair GRAMUSDT")
+
+    open_5m = None
+    if need_5m_open:
+        try:
+            kr = await client.get(
+                "https://api.bybit.com/v5/market/kline",
+                params={"category": "spot", "symbol": "GRAMUSDT", "interval": "5", "limit": "2"},
+            )
+            kr.raise_for_status()
+            klist = (kr.json().get("result") or {}).get("list") or []
+            if len(klist) >= 2:
+                open_5m = to_dec(klist[1][1])
+            elif klist:
+                open_5m = to_dec(klist[0][1])
+        except Exception:
+            pass
+    return PriceData(source="Bybit", price=price, open_5m=open_5m)
+
+
+async def fetch_gate(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
+    r = await client.get(
+        "https://api.gateio.ws/api/v4/spot/tickers",
+        params={"currency_pair": "GRAM_USDT"},
+    )
+    r.raise_for_status()
+    arr = r.json() or []
+    if not arr:
+        raise ValueError("Gate: empty list")
+    item = arr[0]
+    price = to_dec(item.get("last"))
+    vol = to_dec(item.get("base_volume")) or Decimal("0")
+    if price is None or price <= 0 or vol <= 0:
+        raise ValueError("Gate: inactive pair GRAM_USDT")
+
+    open_5m = None
+    if need_5m_open:
+        try:
+            kr = await client.get(
+                "https://api.gateio.ws/api/v4/spot/candlesticks",
+                params={"currency_pair": "GRAM_USDT", "interval": "5m", "limit": "2"},
+            )
+            kr.raise_for_status()
+            klist = kr.json() or []
+            # Gate: [ts, quote_vol, close, high, low, open, base_vol, closed]
+            if klist:
+                open_5m = to_dec(klist[0][5])
+        except Exception:
+            pass
+    return PriceData(source="Gate", price=price, open_5m=open_5m)
+
+
+async def fetch_binance(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
+    r = await client.get(
+        "https://api.binance.com/api/v3/ticker/24hr",
+        params={"symbol": "GRAMUSDT"},
+    )
+    r.raise_for_status()
+    item = r.json()
+    price = to_dec(item.get("lastPrice"))
+    vol = to_dec(item.get("volume")) or Decimal("0")
+    if price is None or price <= 0 or vol <= 0:
+        raise ValueError("Binance: inactive pair GRAMUSDT")
+    _check_fresh(item.get("closeTime"))
 
     open_5m = None
     if need_5m_open:
         try:
             kr = await client.get(
                 "https://api.binance.com/api/v3/klines",
-                params={"symbol": "TONUSDT", "interval": "5m", "limit": "2"},
+                params={"symbol": "GRAMUSDT", "interval": "5m", "limit": "2"},
             )
             kr.raise_for_status()
-            klist = kr.json()
+            klist = kr.json() or []
             if klist:
                 open_5m = to_dec(klist[0][1])
         except Exception:
@@ -210,23 +266,26 @@ async def fetch_binance(client: httpx.AsyncClient, need_5m_open: bool = False) -
 
 async def fetch_mexc(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
     r = await client.get(
-        "https://api.mexc.com/api/v3/ticker/price",
-        params={"symbol": "TONUSDT"},
+        "https://api.mexc.com/api/v3/ticker/24hr",
+        params={"symbol": "GRAMUSDT"},
     )
     r.raise_for_status()
-    price = to_dec(r.json().get("price"))
-    if price is None:
-        raise ValueError("MEXC: empty price")
+    item = r.json()
+    price = to_dec(item.get("lastPrice"))
+    vol = to_dec(item.get("volume")) or Decimal("0")
+    if price is None or price <= 0 or vol <= 0:
+        raise ValueError("MEXC: inactive pair GRAMUSDT")
+    _check_fresh(item.get("closeTime"))
 
     open_5m = None
     if need_5m_open:
         try:
             kr = await client.get(
                 "https://api.mexc.com/api/v3/klines",
-                params={"symbol": "TONUSDT", "interval": "5m", "limit": "2"},
+                params={"symbol": "GRAMUSDT", "interval": "5m", "limit": "2"},
             )
             kr.raise_for_status()
-            klist = kr.json()
+            klist = kr.json() or []
             if klist:
                 open_5m = to_dec(klist[0][1])
         except Exception:
@@ -234,18 +293,18 @@ async def fetch_mexc(client: httpx.AsyncClient, need_5m_open: bool = False) -> P
     return PriceData(source="MEXC", price=price, open_5m=open_5m)
 
 
-FETCHERS = (fetch_bybit, fetch_okx, fetch_binance, fetch_mexc)
+FETCHERS = (fetch_okx, fetch_bybit, fetch_gate, fetch_binance, fetch_mexc)
 
 
-async def get_ton_price(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
+async def get_gram_price(client: httpx.AsyncClient, need_5m_open: bool = False) -> PriceData:
     last_err = None
     for fn in FETCHERS:
         try:
             return await fn(client, need_5m_open=need_5m_open)
         except Exception as e:
-            logging.warning("Источник %s не ответил: %r", fn.__name__, e)
+            logging.warning("Источник %s пропущен: %r", fn.__name__, e)
             last_err = e
-    raise RuntimeError(f"Все биржи недоступны: {last_err!r}")
+    raise RuntimeError(f"Все биржи недоступны для GRAM/USDT: {last_err!r}")
 
 
 def build_message(price: Decimal, prev_price: Decimal | None) -> str:
@@ -286,7 +345,28 @@ def seconds_until_next_tick() -> float:
     if not ALIGN_TO_CLOCK or INTERVAL_SEC <= 0:
         return max(5, INTERVAL_SEC)
     rem = INTERVAL_SEC - (time.time() % INTERVAL_SEC)
-    return rem if rem >= 1 else INTERVAL_SEC
+    return rem if rem >= 2 else INTERVAL_SEC
+
+
+async def start_health_server(port: int):
+    """Минимальный HTTP-ответ 200 OK на PORT, чтобы хостинг не перезапускал контейнер по healthcheck."""
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            await asyncio.wait_for(reader.read(1024), timeout=2.0)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(handle, host="0.0.0.0", port=port)
+    logging.info("HTTP healthcheck слушает порт %d", port)
+    return server
 
 
 async def main() -> None:
@@ -298,21 +378,41 @@ async def main() -> None:
         except NotImplementedError:
             pass
 
-    prev_price: Decimal | None = load_prev_price()
+    health_srv = None
+    if HEALTH_PORT > 0:
+        try:
+            health_srv = await start_health_server(HEALTH_PORT)
+        except Exception as e:
+            logging.warning("Не удалось поднять healthcheck на порту %d: %r", HEALTH_PORT, e)
+
+    prev_price, last_ts = load_state()
+    if last_ts > 0 and (time.time() - last_ts) > max(INTERVAL_SEC * 2, 600):
+        prev_price = None
+
     timeout = httpx.Timeout(12.0, connect=6.0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         logging.info(
-            "TON парсер запущен -> канал %s, интервал %d сек, state=%s",
+            "GRAM/USDT парсер запущен -> канал %s, интервал %d сек, state=%s",
             CHANNEL_ID, INTERVAL_SEC, STATE_FILE,
         )
+
+        # Защита от спама дублями при рестартах контейнера: если недавно уже слали — досыпаем до тика
+        if last_ts > 0 and (time.time() - last_ts) < max(10, INTERVAL_SEC - 10):
+            wait0 = seconds_until_next_tick()
+            logging.info("Недавно уже отправляли (%.0fс назад) — ждём %.0fс до следующего тика", time.time() - last_ts, wait0)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=wait0)
+            except asyncio.TimeoutError:
+                pass
+
         while not stop_event.is_set():
             try:
-                data = await get_ton_price(client, need_5m_open=(prev_price is None))
+                data = await get_gram_price(client, need_5m_open=(prev_price is None))
                 base_price = prev_price if prev_price is not None else data.open_5m
                 text = build_message(data.price, base_price)
                 await send_to_channel(client, text)
                 prev_price = data.price
-                save_prev_price(prev_price)
+                save_state(prev_price)
                 logging.info(
                     "Отправлено: $%s %s (%s)",
                     fmt_exact(data.price),
@@ -327,7 +427,10 @@ async def main() -> None:
             except asyncio.TimeoutError:
                 pass
 
-    logging.info("TON парсер остановлен корректно")
+    if health_srv is not None:
+        health_srv.close()
+        await health_srv.wait_closed()
+    logging.info("GRAM парсер остановлен корректно")
 
 
 if __name__ == "__main__":
