@@ -52,25 +52,48 @@ CHANNEL_ID = os.getenv("CHANNEL_ID", "@gram_parser").strip()
 LINK_URL = os.getenv("LINK_URL", "https://t.me/gram_parser").strip()
 INTERVAL_SEC = max(10, int(os.getenv("INTERVAL_SEC", "120")))   # 120 = 2 мин (60 = 1 мин, 180 = 3 мин, 300 = 5 мин)
 ALIGN_TO_CLOCK = os.getenv("ALIGN_TO_CLOCK", "0") == "1"        # 0 = строго каждые INTERVAL_SEC
-MIN_DECIMALS = int(os.getenv("MIN_DECIMALS", "4"))              # минимум знаков после запятой (без округления)
+MIN_DECIMALS = int(os.getenv("MIN_DECIMALS", "4"))              # минимум знаков для GRAM в канале (без округления)
 ALERT_POLL_SEC = max(2, int(os.getenv("ALERT_POLL_SEC", "3")))  # частота проверки лимитов (только если есть активные)
 STATE_FILE = _resolve_data_file("STATE_FILE", "gram_state.json")
 ALERTS_FILE = _resolve_data_file("ALERTS_FILE", "gram_alerts.json")
-HEALTH_PORT = int(os.getenv("PORT", "0") or "0")                # HTTP 200 OK на PORT, если хостинг пингует контейнер
+HEALTH_PORT = int(os.getenv("PORT", "0") or "0")
 
-# Опционально: ограничить доступ к личным алертам по TG ID (через запятую). Если пусто — доступно любому в личке.
 ALLOWED_USERS = {
     int(x.strip())
     for x in os.getenv("ALLOWED_USERS", "").split(",")
     if x.strip().isdigit()
 }
 
+# Монеты в меню бота (канал всегда остаётся строго под GRAM)
+SUPPORTED_COINS = ("GRAM", "TON", "NOT", "BTC", "ETH", "SOL")
+DEFAULT_COIN = "GRAM"
+COIN_MIN_DECIMALS = {
+    "GRAM": MIN_DECIMALS,
+    "TON": 4,
+    "NOT": 6,
+    "BTC": 2,
+    "ETH": 2,
+    "SOL": 2,
+}
+
 
 @dataclass
 class PriceData:
+    coin: str
     source: str
     price: Decimal
     open_prev: Decimal | None = None
+
+
+def norm_coin(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = re.sub(r"[^A-Za-z0-9]", "", raw.strip()).upper()
+    if s.endswith("USDT") and len(s) > 4:
+        s = s[:-4]
+    if 2 <= len(s) <= 10:
+        return s
+    return None
 
 
 def to_dec(val) -> Decimal | None:
@@ -82,22 +105,22 @@ def to_dec(val) -> Decimal | None:
         return None
 
 
-def fmt_exact(d: Decimal, min_decimals: int = MIN_DECIMALS) -> str:
+def fmt_exact(d: Decimal, coin: str = DEFAULT_COIN) -> str:
     """Точный вывод числа без округлений и без научной записи (1e-5)."""
+    min_dec = COIN_MIN_DECIMALS.get(coin, 4)
     s = format(d, "f")
     if "." in s:
         whole, frac = s.split(".", 1)
         frac = frac.rstrip("0")
-        if len(frac) < min_decimals:
-            frac = frac.ljust(min_decimals, "0")
+        if len(frac) < min_dec:
+            frac = frac.ljust(min_dec, "0")
         return f"{whole}.{frac}" if frac else whole
-    if min_decimals > 0:
-        return f"{s}.{'0' * min_decimals}"
+    if min_dec > 0:
+        return f"{s}.{'0' * min_dec}"
     return s
 
 
 def fmt_interval_label(sec: int) -> str:
-    """Короткая подпись периода: '1min', '2min', '3min', '5min' или '90s'."""
     if sec >= 60 and sec % 60 == 0:
         return f"{sec // 60}min"
     return f"{sec}s"
@@ -116,7 +139,7 @@ def fmt_pct_interval(cur: Decimal, prev: Decimal | None, interval_sec: int = INT
     return f"(0.00% | {lbl})"
 
 
-# --- Хранение состояния канала и личных алертов ---
+# --- Хранение состояния канала, активной монеты юзера и алертов ---
 
 def load_state() -> tuple[Decimal | None, float]:
     if not os.path.isfile(STATE_FILE):
@@ -140,26 +163,49 @@ def save_state(price: Decimal, ts: float | None = None) -> None:
         logging.warning("Не удалось сохранить %s", STATE_FILE)
 
 
-# alerts: list of {"id": int, "chat_id": int, "target": str, "direction": "below"|"above", "created_at": float}
+# alerts: list of {"id": int, "chat_id": int, "coin": str, "target": str, "direction": "below"|"above", "created_at": float}
 _alerts: list[dict] = []
+_user_coins: dict[int, str] = {}
 _alerts_next_id = 1
 
 
 def load_alerts() -> None:
-    global _alerts, _alerts_next_id
+    global _alerts, _user_coins, _alerts_next_id
     if not os.path.isfile(ALERTS_FILE):
         _alerts = []
+        _user_coins = {}
         _alerts_next_id = 1
         return
     try:
         with open(ALERTS_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, list):
-            _alerts = [a for a in raw if isinstance(a, dict) and to_dec(a.get("target")) is not None]
-            _alerts_next_id = max((int(a.get("id", 0)) for a in _alerts), default=0) + 1
+            # Старый формат (просто список алертов без поля coin)
+            items = raw
+            coins_map = {}
+        elif isinstance(raw, dict):
+            items = raw.get("alerts") or []
+            coins_map = raw.get("user_coins") or {}
+        else:
+            items, coins_map = [], {}
+
+        _alerts = []
+        for a in items:
+            if not isinstance(a, dict) or to_dec(a.get("target")) is None:
+                continue
+            a = dict(a)
+            a["coin"] = norm_coin(a.get("coin")) or DEFAULT_COIN
+            _alerts.append(a)
+        _user_coins = {
+            int(k): (norm_coin(v) or DEFAULT_COIN)
+            for k, v in coins_map.items()
+            if str(k).lstrip("-").isdigit()
+        }
+        _alerts_next_id = max((int(a.get("id", 0)) for a in _alerts), default=0) + 1
     except Exception:
         logging.warning("Не удалось загрузить %s", ALERTS_FILE)
         _alerts = []
+        _user_coins = {}
         _alerts_next_id = 1
 
 
@@ -168,18 +214,32 @@ def save_alerts() -> None:
         parent = os.path.dirname(os.path.abspath(ALERTS_FILE))
         if parent:
             os.makedirs(parent, exist_ok=True)
+        payload = {
+            "alerts": _alerts,
+            "user_coins": {str(k): v for k, v in _user_coins.items()},
+        }
         with open(ALERTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(_alerts, f, ensure_ascii=False)
+            json.dump(payload, f, ensure_ascii=False)
     except Exception:
         logging.warning("Не удалось сохранить %s", ALERTS_FILE)
 
 
-def add_alert(chat_id: int, target: Decimal, current_price: Decimal) -> dict:
+def get_user_coin(chat_id: int) -> str:
+    return _user_coins.get(chat_id, DEFAULT_COIN)
+
+
+def set_user_coin(chat_id: int, coin: str) -> None:
+    _user_coins[chat_id] = coin
+    save_alerts()
+
+
+def add_alert(chat_id: int, coin: str, target: Decimal, current_price: Decimal) -> dict:
     global _alerts_next_id
     direction = "below" if target < current_price else "above"
     item = {
         "id": _alerts_next_id,
         "chat_id": chat_id,
+        "coin": coin,
         "target": format(target, "f"),
         "direction": direction,
         "created_at": time.time(),
@@ -212,10 +272,22 @@ def user_alerts(chat_id: int) -> list[dict]:
     return [a for a in _alerts if a["chat_id"] == chat_id]
 
 
-def pop_triggered_alerts(price: Decimal) -> list[dict]:
+def active_alert_coins() -> list[str]:
+    seen = []
+    for a in _alerts:
+        c = a.get("coin") or DEFAULT_COIN
+        if c not in seen:
+            seen.append(c)
+    return seen
+
+
+def pop_triggered_alerts(coin: str, price: Decimal) -> list[dict]:
     triggered = []
     remaining = []
     for a in _alerts:
+        if (a.get("coin") or DEFAULT_COIN) != coin:
+            remaining.append(a)
+            continue
         t = to_dec(a.get("target"))
         if t is None:
             continue
@@ -244,22 +316,20 @@ def _candle_mins() -> int:
     return max(1, round(INTERVAL_SEC / 60))
 
 
-# --- Источники цен GRAM / USDT ---
+# --- Мультивалютные источники цен ({COIN}/USDT) ---
 
-async def fetch_okx(client: httpx.AsyncClient, need_open: bool = False) -> PriceData:
-    r = await client.get(
-        "https://www.okx.com/api/v5/market/ticker",
-        params={"instId": "GRAM-USDT"},
-    )
+async def fetch_okx(client: httpx.AsyncClient, coin: str, need_open: bool = False) -> PriceData:
+    inst = f"{coin}-USDT"
+    r = await client.get("https://www.okx.com/api/v5/market/ticker", params={"instId": inst})
     r.raise_for_status()
     data = r.json().get("data") or []
     if not data:
-        raise ValueError("OKX: empty data")
+        raise ValueError(f"OKX: empty {inst}")
     item = data[0]
     price = to_dec(item.get("last"))
     vol = to_dec(item.get("vol24h")) or Decimal("0")
     if price is None or price <= 0 or vol <= 0:
-        raise ValueError("OKX: inactive pair GRAM-USDT")
+        raise ValueError(f"OKX: inactive {inst}")
     _check_fresh(item.get("ts"))
 
     open_prev = None
@@ -268,7 +338,7 @@ async def fetch_okx(client: httpx.AsyncClient, need_open: bool = False) -> Price
             mins = _candle_mins()
             kr = await client.get(
                 "https://www.okx.com/api/v5/market/candles",
-                params={"instId": "GRAM-USDT", "bar": "1m", "limit": str(min(mins + 1, 100))},
+                params={"instId": inst, "bar": "1m", "limit": str(min(mins + 1, 100))},
             )
             kr.raise_for_status()
             klist = kr.json().get("data") or []
@@ -276,23 +346,24 @@ async def fetch_okx(client: httpx.AsyncClient, need_open: bool = False) -> Price
                 open_prev = to_dec(klist[min(mins, len(klist) - 1)][1])
         except Exception:
             pass
-    return PriceData(source="OKX", price=price, open_prev=open_prev)
+    return PriceData(coin=coin, source="OKX", price=price, open_prev=open_prev)
 
 
-async def fetch_bybit(client: httpx.AsyncClient, need_open: bool = False) -> PriceData:
+async def fetch_bybit(client: httpx.AsyncClient, coin: str, need_open: bool = False) -> PriceData:
+    sym = f"{coin}USDT"
     r = await client.get(
         "https://api.bybit.com/v5/market/tickers",
-        params={"category": "spot", "symbol": "GRAMUSDT"},
+        params={"category": "spot", "symbol": sym},
     )
     r.raise_for_status()
     lst = (r.json().get("result") or {}).get("list") or []
     if not lst:
-        raise ValueError("Bybit: empty list")
+        raise ValueError(f"Bybit: empty {sym}")
     item = lst[0]
     price = to_dec(item.get("lastPrice"))
     vol = to_dec(item.get("volume24h")) or Decimal("0")
     if price is None or price <= 0 or vol <= 0:
-        raise ValueError("Bybit: inactive pair GRAMUSDT")
+        raise ValueError(f"Bybit: inactive {sym}")
 
     open_prev = None
     if need_open:
@@ -300,7 +371,7 @@ async def fetch_bybit(client: httpx.AsyncClient, need_open: bool = False) -> Pri
             mins = _candle_mins()
             kr = await client.get(
                 "https://api.bybit.com/v5/market/kline",
-                params={"category": "spot", "symbol": "GRAMUSDT", "interval": "1", "limit": str(min(mins + 1, 100))},
+                params={"category": "spot", "symbol": sym, "interval": "1", "limit": str(min(mins + 1, 100))},
             )
             kr.raise_for_status()
             klist = (kr.json().get("result") or {}).get("list") or []
@@ -308,23 +379,21 @@ async def fetch_bybit(client: httpx.AsyncClient, need_open: bool = False) -> Pri
                 open_prev = to_dec(klist[min(mins, len(klist) - 1)][1])
         except Exception:
             pass
-    return PriceData(source="Bybit", price=price, open_prev=open_prev)
+    return PriceData(coin=coin, source="Bybit", price=price, open_prev=open_prev)
 
 
-async def fetch_gate(client: httpx.AsyncClient, need_open: bool = False) -> PriceData:
-    r = await client.get(
-        "https://api.gateio.ws/api/v4/spot/tickers",
-        params={"currency_pair": "GRAM_USDT"},
-    )
+async def fetch_gate(client: httpx.AsyncClient, coin: str, need_open: bool = False) -> PriceData:
+    pair = f"{coin}_USDT"
+    r = await client.get("https://api.gateio.ws/api/v4/spot/tickers", params={"currency_pair": pair})
     r.raise_for_status()
     arr = r.json() or []
     if not arr:
-        raise ValueError("Gate: empty list")
+        raise ValueError(f"Gate: empty {pair}")
     item = arr[0]
     price = to_dec(item.get("last"))
     vol = to_dec(item.get("base_volume")) or Decimal("0")
     if price is None or price <= 0 or vol <= 0:
-        raise ValueError("Gate: inactive pair GRAM_USDT")
+        raise ValueError(f"Gate: inactive {pair}")
 
     open_prev = None
     if need_open:
@@ -332,7 +401,7 @@ async def fetch_gate(client: httpx.AsyncClient, need_open: bool = False) -> Pric
             mins = _candle_mins()
             kr = await client.get(
                 "https://api.gateio.ws/api/v4/spot/candlesticks",
-                params={"currency_pair": "GRAM_USDT", "interval": "1m", "limit": str(min(mins + 1, 100))},
+                params={"currency_pair": pair, "interval": "1m", "limit": str(min(mins + 1, 100))},
             )
             kr.raise_for_status()
             klist = kr.json() or []
@@ -340,20 +409,18 @@ async def fetch_gate(client: httpx.AsyncClient, need_open: bool = False) -> Pric
                 open_prev = to_dec(klist[0][5])
         except Exception:
             pass
-    return PriceData(source="Gate", price=price, open_prev=open_prev)
+    return PriceData(coin=coin, source="Gate", price=price, open_prev=open_prev)
 
 
-async def fetch_binance(client: httpx.AsyncClient, need_open: bool = False) -> PriceData:
-    r = await client.get(
-        "https://api.binance.com/api/v3/ticker/24hr",
-        params={"symbol": "GRAMUSDT"},
-    )
+async def fetch_binance(client: httpx.AsyncClient, coin: str, need_open: bool = False) -> PriceData:
+    sym = f"{coin}USDT"
+    r = await client.get("https://api.binance.com/api/v3/ticker/24hr", params={"symbol": sym})
     r.raise_for_status()
     item = r.json()
     price = to_dec(item.get("lastPrice"))
     vol = to_dec(item.get("volume")) or Decimal("0")
     if price is None or price <= 0 or vol <= 0:
-        raise ValueError("Binance: inactive pair GRAMUSDT")
+        raise ValueError(f"Binance: inactive {sym}")
     _check_fresh(item.get("closeTime"))
 
     open_prev = None
@@ -362,7 +429,7 @@ async def fetch_binance(client: httpx.AsyncClient, need_open: bool = False) -> P
             mins = _candle_mins()
             kr = await client.get(
                 "https://api.binance.com/api/v3/klines",
-                params={"symbol": "GRAMUSDT", "interval": "1m", "limit": str(min(mins + 1, 100))},
+                params={"symbol": sym, "interval": "1m", "limit": str(min(mins + 1, 100))},
             )
             kr.raise_for_status()
             klist = kr.json() or []
@@ -370,20 +437,18 @@ async def fetch_binance(client: httpx.AsyncClient, need_open: bool = False) -> P
                 open_prev = to_dec(klist[0][1])
         except Exception:
             pass
-    return PriceData(source="Binance", price=price, open_prev=open_prev)
+    return PriceData(coin=coin, source="Binance", price=price, open_prev=open_prev)
 
 
-async def fetch_mexc(client: httpx.AsyncClient, need_open: bool = False) -> PriceData:
-    r = await client.get(
-        "https://api.mexc.com/api/v3/ticker/24hr",
-        params={"symbol": "GRAMUSDT"},
-    )
+async def fetch_mexc(client: httpx.AsyncClient, coin: str, need_open: bool = False) -> PriceData:
+    sym = f"{coin}USDT"
+    r = await client.get("https://api.mexc.com/api/v3/ticker/24hr", params={"symbol": sym})
     r.raise_for_status()
     item = r.json()
     price = to_dec(item.get("lastPrice"))
     vol = to_dec(item.get("volume")) or Decimal("0")
     if price is None or price <= 0 or vol <= 0:
-        raise ValueError("MEXC: inactive pair GRAMUSDT")
+        raise ValueError(f"MEXC: inactive {sym}")
     _check_fresh(item.get("closeTime"))
 
     open_prev = None
@@ -392,7 +457,7 @@ async def fetch_mexc(client: httpx.AsyncClient, need_open: bool = False) -> Pric
             mins = _candle_mins()
             kr = await client.get(
                 "https://api.mexc.com/api/v3/klines",
-                params={"symbol": "GRAMUSDT", "interval": "1m", "limit": str(min(mins + 1, 100))},
+                params={"symbol": sym, "interval": "1m", "limit": str(min(mins + 1, 100))},
             )
             kr.raise_for_status()
             klist = kr.json() or []
@@ -400,39 +465,40 @@ async def fetch_mexc(client: httpx.AsyncClient, need_open: bool = False) -> Pric
                 open_prev = to_dec(klist[0][1])
         except Exception:
             pass
-    return PriceData(source="MEXC", price=price, open_prev=open_prev)
+    return PriceData(coin=coin, source="MEXC", price=price, open_prev=open_prev)
 
 
 FETCHERS = [fetch_okx, fetch_bybit, fetch_gate, fetch_binance, fetch_mexc]
-_preferred_idx = 0
+_preferred_by_coin: dict[str, int] = {}
 
 
-async def get_gram_price(client: httpx.AsyncClient, need_open: bool = False) -> PriceData:
-    global _preferred_idx
+async def get_coin_price(client: httpx.AsyncClient, coin: str, need_open: bool = False) -> PriceData:
+    coin = norm_coin(coin) or DEFAULT_COIN
     n = len(FETCHERS)
+    start_idx = _preferred_by_coin.get(coin, 0)
     last_err = None
     for offset in range(n):
-        idx = (_preferred_idx + offset) % n
+        idx = (start_idx + offset) % n
         fn = FETCHERS[idx]
         try:
-            res = await fn(client, need_open=need_open)
-            _preferred_idx = idx
+            res = await fn(client, coin, need_open=need_open)
+            _preferred_by_coin[coin] = idx
             return res
         except Exception as e:
-            logging.warning("Источник %s пропущен: %r", fn.__name__, e)
+            logging.warning("Источник %s (%s) пропущен: %r", fn.__name__, coin, e)
             last_err = e
-    raise RuntimeError(f"Все биржи недоступны для GRAM/USDT: {last_err!r}")
+    raise RuntimeError(f"Пара {coin}/USDT недоступна на биржах ({last_err!r})")
 
 
-# --- Telegram API helpers ---
+# --- Telegram API и экраны ---
 
 def build_channel_message(price: Decimal, prev_price: Decimal | None, interval_sec: int = INTERVAL_SEC) -> str:
-    """Пост в канал:
+    """Пост в канал (строго GRAM):
     $0.7391
     (-0.09% | 3min)
     """
     href = html.escape(LINK_URL, quote=True)
-    line1 = f"${fmt_exact(price)}"
+    line1 = f"${fmt_exact(price, 'GRAM')}"
     line2 = fmt_pct_interval(price, prev_price, interval_sec)
     return f'<a href="{href}">{line1}</a>\n<a href="{href}">{line2}</a>'
 
@@ -466,30 +532,71 @@ async def send_message(client: httpx.AsyncClient, chat_id: int | str, text: str,
     await tg_call(client, "sendMessage", payload)
 
 
-def render_alerts_list(chat_id: int) -> tuple[str, dict | None]:
+def build_coins_keyboard(active_coin: str) -> dict:
+    rows = []
+    row = []
+    for c in SUPPORTED_COINS:
+        label = f"• {c}" if c == active_coin else c
+        row.append({"text": label, "callback_data": f"coin:{c}"})
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "Мои лимиты (/list)", "callback_data": "show_list"}])
+    return {"inline_keyboard": rows}
+
+
+def render_alerts_list(chat_id: int) -> tuple[str, dict]:
     items = user_alerts(chat_id)
+    active_coin = get_user_coin(chat_id)
     if not items:
         return (
-            "Активных лимитов нет.\n\n"
-            "Чтобы поставить уведомление, просто отправь цену числом (например <code>0.69</code>) или <code>/alert 0.69</code>.",
-            None,
+            f"Активных лимитов нет.\n\n"
+            f"Выбранная монета: <b>{active_coin}</b>\n"
+            f"Просто отправь цену числом (например <code>0.69</code>) или быструю команду: <code>/alert ton 5.5</code>.",
+            {"inline_keyboard": [[{"text": "Выбрать монету", "callback_data": "show_coins"}]]},
         )
-    lines = ["<b>Твои активные лимиты (GRAM/USDT):</b>", ""]
+    lines = ["<b>Твои активные лимиты:</b>", ""]
     buttons = []
     for a in items:
+        c = a.get("coin") or DEFAULT_COIN
         t = to_dec(a["target"])
         cond = "≤" if a["direction"] == "below" else "≥"
-        lbl = f"{cond} ${fmt_exact(t)}"
-        lines.append(f"• #{a['id']} — <code>{lbl}</code>")
+        lbl = f"{c} {cond} ${fmt_exact(t, c)}"
+        lines.append(f"• #{a['id']} — <b>{c}</b> <code>{cond} ${fmt_exact(t, c)}</code>")
         buttons.append([{"text": f"Удалить #{a['id']} ({lbl})", "callback_data": f"del:{a['id']}"}])
-    buttons.append([{"text": "Удалить все", "callback_data": "clear"}])
+    buttons.append([
+        {"text": "Выбрать монету", "callback_data": "show_coins"},
+        {"text": "Удалить все", "callback_data": "clear"},
+    ])
     return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+async def render_coin_menu(client: httpx.AsyncClient, chat_id: int, header_prefix: str = "") -> tuple[str, dict]:
+    coin = get_user_coin(chat_id)
+    try:
+        data = await get_coin_price(client, coin)
+        price_line = f"Текущий курс <b>{coin}/USDT</b>: <code>${fmt_exact(data.price, coin)}</code> ({data.source})"
+    except Exception:
+        price_line = f"Активная монета: <b>{coin}/USDT</b>"
+
+    text = (
+        f"{header_prefix}"
+        f"{price_line}\n\n"
+        f"Выбери монету кнопкой ниже и просто отправь цену числом (например <code>0.735</code>), чтобы поставить уведомление.\n\n"
+        f"<b>Быстрые команды:</b>\n"
+        f"• <code>/price ton</code> — курс любой монеты\n"
+        f"• <code>/alert ton 5.5</code> — лимит в одно сообщение\n"
+        f"• <code>/list</code> — твои активные лимиты"
+    )
+    return text, build_coins_keyboard(coin)
 
 
 async def handle_private_message(client: httpx.AsyncClient, msg: dict) -> None:
     chat = msg.get("chat") or {}
     if chat.get("type") != "private":
-        return  # В каналы и группы бот на команды НЕ отвечает
+        return
 
     chat_id = chat["id"]
     user_id = (msg.get("from") or {}).get("id", chat_id)
@@ -502,33 +609,25 @@ async def handle_private_message(client: httpx.AsyncClient, msg: dict) -> None:
 
     low = text.lower()
 
-    if low.startswith(("/start", "/help")):
-        try:
-            data = await get_gram_price(client)
-            cur_line = f"Текущий курс GRAM/USDT: <b>${fmt_exact(data.price)}</b> ({data.source})\n\n"
-        except Exception:
-            cur_line = ""
-        await send_message(
-            client,
-            chat_id,
-            f"{cur_line}"
-            "<b>Личные уведомления по лимиту</b> (приходят только сюда, в канал ничего не попадает):\n\n"
-            "• Просто отправь цену, например <code>0.69</code> — бот сам поймёт, ждать падения или роста\n"
-            "• <code>/alert 0.69</code> — то же самое командой\n"
-            "• <code>/alerts</code> — список активных лимитов и удаление\n"
-            "• <code>/price</code> — текущий курс",
-        )
+    if low.startswith(("/start", "/help", "/coins")):
+        body, kb = await render_coin_menu(client, chat_id)
+        await send_message(client, chat_id, body, reply_markup=kb)
         return
 
     if low.startswith(("/price", "/p")):
+        parts = text.split()
+        coin = norm_coin(parts[1]) if len(parts) >= 2 else get_user_coin(chat_id)
+        if not coin:
+            await send_message(client, chat_id, "Укажи тикер монеты, например: <code>/price ton</code>")
+            return
         try:
-            data = await get_gram_price(client)
-            await send_message(client, chat_id, f"GRAM/USDT: <b>${fmt_exact(data.price)}</b> ({data.source})")
+            data = await get_coin_price(client, coin)
+            await send_message(client, chat_id, f"<b>{coin}/USDT:</b> <code>${fmt_exact(data.price, coin)}</code> ({data.source})")
         except Exception as e:
-            await send_message(client, chat_id, f"Не удалось получить курс: {html.escape(str(e))}")
+            await send_message(client, chat_id, f"Не удалось получить курс {html.escape(coin)}: {html.escape(str(e))}")
         return
 
-    if low.startswith(("/alerts", "/list")):
+    if low.startswith(("/list", "/alerts")):
         body, kb = render_alerts_list(chat_id)
         await send_message(client, chat_id, body, reply_markup=kb)
         return
@@ -547,41 +646,60 @@ async def handle_private_message(client: httpx.AsyncClient, msg: dict) -> None:
         await send_message(client, chat_id, "Лимит удалён." if ok else "Лимит с таким номером не найден.")
         return
 
-    # Установка лимита: `/alert 0.69`, `/a 0.69` или просто число `0.69` / `$0.69`
-    raw_num = None
+    # Парсинг лимита:
+    # 1) `/alert ton 5.5` или `/alert 0.69`
+    # 2) `ton 5.5`
+    # 3) просто число `0.69` / `$0.69` (для активной монеты)
+    target_coin: str | None = None
+    raw_num: str | None = None
+
     if low.startswith(("/alert", "/a")):
-        parts = text.split(maxsplit=1)
-        if len(parts) < 2:
-            await send_message(client, chat_id, "Укажи цену, например: <code>/alert 0.69</code>")
+        parts = text.split()
+        if len(parts) == 2:
+            target_coin = get_user_coin(chat_id)
+            raw_num = parts[1].lstrip("$")
+        elif len(parts) >= 3:
+            target_coin = norm_coin(parts[1])
+            raw_num = parts[2].lstrip("$")
+        else:
+            await send_message(client, chat_id, "Пример: <code>/alert 0.69</code> или <code>/alert ton 5.5</code>")
             return
-        raw_num = parts[1].strip().lstrip("$")
     elif re.fullmatch(r"\$?\d+([.,]\d+)?", text):
+        target_coin = get_user_coin(chat_id)
         raw_num = text.lstrip("$")
+    else:
+        m = re.fullmatch(r"([A-Za-z0-9]{2,10})\s+\$?(\d+(?:[.,]\d+)?)", text)
+        if m:
+            target_coin = norm_coin(m.group(1))
+            raw_num = m.group(2)
 
     if raw_num is not None:
+        if not target_coin:
+            await send_message(client, chat_id, "Некорректный тикер монеты. Пример: <code>/alert ton 5.5</code>")
+            return
         target = to_dec(raw_num)
         if target is None or target <= 0:
             await send_message(client, chat_id, "Некорректная цена. Пример: <code>0.69</code>")
             return
         try:
-            data = await get_gram_price(client)
+            data = await get_coin_price(client, target_coin)
         except Exception as e:
-            await send_message(client, chat_id, f"Не удалось получить текущую цену: {html.escape(str(e))}")
+            await send_message(client, chat_id, f"Не удалось получить курс {html.escape(target_coin)}: {html.escape(str(e))}")
             return
 
         if target == data.price:
-            await send_message(client, chat_id, f"Курс уже равен <b>${fmt_exact(data.price)}</b>.")
+            await send_message(client, chat_id, f"Курс <b>{target_coin}/USDT</b> уже равен <b>${fmt_exact(data.price, target_coin)}</b>.")
             return
 
-        item = add_alert(chat_id, target, data.price)
+        item = add_alert(chat_id, target_coin, target, data.price)
         cond_txt = "опустится до" if item["direction"] == "below" else "вырастет до"
         sign = "≤" if item["direction"] == "below" else "≥"
         await send_message(
             client,
             chat_id,
-            f"Лимит #{item['id']} установлен: <b>{sign} ${fmt_exact(target)}</b>\n"
-            f"Сейчас: <code>${fmt_exact(data.price)}</code>\n"
-            f"Напишу моментально, как только GRAM {cond_txt} этой цены.",
+            f"Лимит #{item['id']} установлен: <b>{target_coin} {sign} ${fmt_exact(target, target_coin)}</b>\n"
+            f"Сейчас: <code>${fmt_exact(data.price, target_coin)}</code> ({data.source})\n"
+            f"Напишу моментально, как только {target_coin} {cond_txt} этой цены.",
         )
 
 
@@ -597,30 +715,48 @@ async def handle_callback(client: httpx.AsyncClient, cb: dict) -> None:
         return
 
     data = cb.get("data") or ""
-    if data.startswith("del:") and data[4:].isdigit():
+    note = "Готово"
+    body: str | None = None
+    kb: dict | None = None
+
+    if data.startswith("coin:"):
+        c = norm_coin(data[5:])
+        if c:
+            set_user_coin(chat_id, c)
+            note = f"Выбрана монета {c}"
+            body, kb = await render_coin_menu(client, chat_id, header_prefix=f"Активная монета изменена на <b>{c}</b>.\n\n")
+    elif data == "show_coins":
+        body, kb = await render_coin_menu(client, chat_id)
+    elif data == "show_list":
+        body, kb = render_alerts_list(chat_id)
+    elif data.startswith("del:") and data[4:].isdigit():
         remove_alert(chat_id, int(data[4:]))
+        note = "Лимит удалён"
+        body, kb = render_alerts_list(chat_id)
     elif data == "clear":
         clear_user_alerts(chat_id)
+        note = "Все лимиты удалены"
+        body, kb = render_alerts_list(chat_id)
 
     try:
-        await tg_call(client, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Готово"})
+        await tg_call(client, "answerCallbackQuery", {"callback_query_id": cb_id, "text": note})
     except Exception:
         pass
 
-    body, kb = render_alerts_list(chat_id)
-    try:
-        payload = {
-            "chat_id": chat_id,
-            "message_id": msg["message_id"],
-            "text": body,
-            "parse_mode": "HTML",
-            "link_preview_options": {"is_disabled": True},
-        }
-        if kb is not None:
-            payload["reply_markup"] = kb
-        await tg_call(client, "editMessageText", payload)
-    except Exception:
-        pass
+    if body is not None:
+        try:
+            payload = {
+                "chat_id": chat_id,
+                "message_id": msg["message_id"],
+                "text": body,
+                "parse_mode": "HTML",
+                "link_preview_options": {"is_disabled": True},
+            }
+            if kb is not None:
+                payload["reply_markup"] = kb
+            await tg_call(client, "editMessageText", payload)
+        except Exception:
+            pass
 
 
 # --- Фоновые задачи ---
@@ -640,7 +776,7 @@ async def wait_until(stop_event: asyncio.Event, target_ts: float) -> None:
 
 
 async def channel_poster_loop(client: httpx.AsyncClient, stop_event: asyncio.Event) -> None:
-    """Публикует ТОЛЬКО регулярный курс GRAM/USDT в канал."""
+    """Публикует в канал СТРОГО GRAM/USDT."""
     prev_price, last_ts = load_state()
     now_ts = time.time()
     if last_ts > 0 and (now_ts - last_ts) > max(INTERVAL_SEC * 2, 600):
@@ -654,7 +790,7 @@ async def channel_poster_loop(client: httpx.AsyncClient, stop_event: asyncio.Eve
         next_ts = now_ts
 
     logging.info(
-        "Постинг в канал %s: интервал %d сек (%s), align=%s",
+        "Постинг в канал %s (строго GRAM): интервал %d сек (%s), align=%s",
         CHANNEL_ID, INTERVAL_SEC, fmt_interval_label(INTERVAL_SEC), ALIGN_TO_CLOCK,
     )
 
@@ -664,7 +800,7 @@ async def channel_poster_loop(client: httpx.AsyncClient, stop_event: asyncio.Eve
     while not stop_event.is_set():
         tick_start = time.time()
         try:
-            data = await get_gram_price(client, need_open=(prev_price is None))
+            data = await get_coin_price(client, "GRAM", need_open=(prev_price is None))
             base_price = prev_price if prev_price is not None else data.open_prev
             text = build_channel_message(data.price, base_price, INTERVAL_SEC)
             await send_message(client, CHANNEL_ID, text)
@@ -672,8 +808,8 @@ async def channel_poster_loop(client: httpx.AsyncClient, stop_event: asyncio.Eve
             prev_price = data.price
             save_state(prev_price, sent_ts)
             logging.info(
-                "Канал: $%s %s (%s, %.2fs)",
-                fmt_exact(data.price),
+                "Канал GRAM: $%s %s (%s, %.2fs)",
+                fmt_exact(data.price, "GRAM"),
                 fmt_pct_interval(data.price, base_price, INTERVAL_SEC),
                 data.source,
                 sent_ts - tick_start,
@@ -692,33 +828,37 @@ async def channel_poster_loop(client: httpx.AsyncClient, stop_event: asyncio.Eve
 
 
 async def alert_watcher_loop(client: httpx.AsyncClient, stop_event: asyncio.Event) -> None:
-    """Проверяет личные лимиты каждые ALERT_POLL_SEC сек. Если алертов нет — молчит и не дергает биржи."""
+    """Проверяет только те монеты, на которые сейчас висят активные лимиты."""
     while not stop_event.is_set():
-        if not _alerts:
+        coins = active_alert_coins()
+        if not coins:
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
             continue
 
-        try:
-            data = await get_gram_price(client, need_open=False)
-            triggered = pop_triggered_alerts(data.price)
-            for a in triggered:
-                t = to_dec(a["target"])
-                cond = "≤" if a["direction"] == "below" else "≥"
-                msg = (
-                    f"<b>GRAM/USDT достиг лимита!</b>\n\n"
-                    f"Цена: <b>${fmt_exact(data.price)}</b> ({data.source})\n"
-                    f"Твой лимит #{a['id']}: <code>{cond} ${fmt_exact(t)}</code>"
-                )
-                try:
-                    await send_message(client, a["chat_id"], msg)
-                    logging.info("Алерт #%s сработал для %s: $%s", a["id"], a["chat_id"], fmt_exact(data.price))
-                except Exception as e:
-                    logging.warning("Не удалось отправить алерт %s: %r", a["chat_id"], e)
-        except Exception as e:
-            logging.warning("Ошибка проверки алертов: %r", e)
+        for coin in coins:
+            if stop_event.is_set():
+                break
+            try:
+                data = await get_coin_price(client, coin, need_open=False)
+                triggered = pop_triggered_alerts(coin, data.price)
+                for a in triggered:
+                    t = to_dec(a["target"])
+                    cond = "≤" if a["direction"] == "below" else "≥"
+                    msg = (
+                        f"<b>{coin}/USDT достиг лимита!</b>\n\n"
+                        f"Цена: <b>${fmt_exact(data.price, coin)}</b> ({data.source})\n"
+                        f"Твой лимит #{a['id']}: <code>{coin} {cond} ${fmt_exact(t, coin)}</code>"
+                    )
+                    try:
+                        await send_message(client, a["chat_id"], msg)
+                        logging.info("Алерт #%s (%s) сработал для %s: $%s", a["id"], coin, a["chat_id"], fmt_exact(data.price, coin))
+                    except Exception as e:
+                        logging.warning("Не удалось отправить алерт %s: %r", a["chat_id"], e)
+            except Exception as e:
+                logging.warning("Ошибка проверки алертов (%s): %r", coin, e)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=ALERT_POLL_SEC)
@@ -727,7 +867,6 @@ async def alert_watcher_loop(client: httpx.AsyncClient, stop_event: asyncio.Even
 
 
 async def telegram_polling_loop(client: httpx.AsyncClient, stop_event: asyncio.Event) -> None:
-    """Слушает команды в личке бота (long polling)."""
     offset = 0
     try:
         await tg_call(
@@ -735,9 +874,10 @@ async def telegram_polling_loop(client: httpx.AsyncClient, stop_event: asyncio.E
             "setMyCommands",
             {
                 "commands": [
-                    {"command": "alert", "description": "Поставить лимит (напр. /alert 0.69)"},
-                    {"command": "alerts", "description": "Мои активные лимиты"},
-                    {"command": "price", "description": "Текущий курс GRAM/USDT"},
+                    {"command": "coins", "description": "Выбрать монету (GRAM, TON, NOT, BTC, ETH, SOL)"},
+                    {"command": "list", "description": "Мои активные лимиты"},
+                    {"command": "price", "description": "Курс монеты (напр. /price ton)"},
+                    {"command": "alert", "description": "Поставить лимит (напр. /alert ton 5.5)"},
                     {"command": "clear", "description": "Удалить все лимиты"},
                 ],
                 "scope": {"type": "all_private_chats"},
